@@ -72,6 +72,11 @@ export {
   toolEmulatorMiddleware,
   type ToolEmulatorOptions,
 } from "./toolEmulator.js";
+export {
+  toolSearchMiddleware,
+  type ToolSearchMiddlewareConfig,
+  deferredToolGroup,
+} from "./toolSearch.js"
 
 /**
  * Provider specific middleware

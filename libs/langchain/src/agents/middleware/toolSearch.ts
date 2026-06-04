@@ -23,8 +23,8 @@ import { ToolMessage } from "@langchain/core/messages";
  */
 const EXECUTION_ENVIRONMENTS = ["auto", "server", "client"] as const;
 export type ExecutionEnvironment = (typeof EXECUTION_ENVIRONMENTS)[number];
-
 const DEFAULT_EXECUTION_ENVIRONMENT: ExecutionEnvironment = "auto";
+
 const DEFAULT_MAX_RESULTS = 5;
 const DEFAULT_MAX_LOADED_TOOLS = 10;
 const SEARCH_TOOL_NAME = "search_tools";
@@ -110,6 +110,20 @@ const searchTool = tool(
 );
 
 /**
+ * TODO: maybe widen the input type. No real need to constrain it to StructuredToolInterface
+ * so long as it improves ergonomics
+ */
+export function deferredToolGroup<T extends StructuredToolInterface>(tools: T[]) {
+  return tools.map((t) => {
+    (t as { extras?: Record<string, unknown> }).extras = {
+      ...(t as { extras?: Record<string, unknown> }).extras,
+      defer_loading: true,
+    };
+    return t;
+  });
+}
+
+/**
  * TODO: These docs will likely change significantly following review
  */
 export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
@@ -120,6 +134,7 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
     name: "ToolSearch",
     contextSchema,
     stateSchema,
+
     wrapModelCall: (request, handler) => {
       const tools = request.tools ?? [];
       const deferred = tools.filter(isDeferred);
@@ -155,6 +170,7 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
 
       return handler({ ...request, tools: [...visible, searchTool] });
     },
+
     wrapToolCall: async (request, handler) => {
       if (request.toolCall.name !== SEARCH_TOOL_NAME) return handler(request);
 
