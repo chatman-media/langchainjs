@@ -30,6 +30,13 @@ const DEFAULT_MAX_LOADED_TOOLS = 10;
 const SEARCH_TOOL_NAME = "search_tools";
 
 /**
+ * Okapi BM25 parameters (standard defaults): k1 controls term-frequency
+ * saturation, b controls document-length normalization.
+ */
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
+
+/**
  * Searches the deferred tools (`candidates`) and returns the discovered tools to
  * surface to the model.
  */
@@ -80,16 +87,80 @@ type ExecutionPlan =
   | { execution: "client" };
 
 /**
- * TODO: Actual search algo
+ * Lowercase and split into terms, also splitting identifiers so tool names match
+ * natural-language queries (`get_weather` / `getWeather` → `get`, `weather`).
  */
-const stubSearch: ToolSearcher = (_query, _candidates, _maxResults) => {
-  return _candidates
-    .map((t) => {
-      const score = 1;
-      return { t, score };
+function tokenize(text: string): string[] {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * The searchable text for a tool: its name, description, and parameter
+ * names/descriptions (mirroring the fields native tool search matches against).
+ */
+function toolSearchText(t: StructuredToolInterface): string {
+  const parts = [t.name, t.description];
+  try {
+    const schema = toJsonSchema(t.schema) as {
+      properties?: Record<string, { description?: string }>;
+    };
+    for (const [name, prop] of Object.entries(schema.properties ?? {})) {
+      parts.push(name, prop?.description ?? "");
+    }
+  } catch {
+    /* schema not convertible — name + description is enough */
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Default tool searcher: Okapi BM25 over the candidate tools, scoring each tool's
+ * searchable text against the query. Corpus statistics (document frequency,
+ * average length) are computed over `candidates` on each call.
+ */
+const bm25Search: ToolSearcher = (query, candidates, maxResults) => {
+  const docs = candidates.map((t) => tokenize(toolSearchText(t)));
+  const n = docs.length;
+  if (n === 0) return [];
+  const avgdl = docs.reduce((sum, doc) => sum + doc.length, 0) / n;
+
+  const docFrequency = new Map<string, number>();
+  for (const doc of docs) {
+    for (const term of new Set(doc)) {
+      docFrequency.set(term, (docFrequency.get(term) ?? 0) + 1);
+    }
+  }
+  const idf = (term: string): number => {
+    const df = docFrequency.get(term) ?? 0;
+    return Math.log((n - df + 0.5) / (df + 0.5) + 1);
+  };
+
+  const queryTerms = tokenize(query);
+  return candidates
+    .map((toolDef, i) => {
+      const doc = docs[i];
+      const termFrequency = new Map<string, number>();
+      for (const term of doc) {
+        termFrequency.set(term, (termFrequency.get(term) ?? 0) + 1);
+      }
+      let score = 0;
+      for (const term of queryTerms) {
+        const tf = termFrequency.get(term) ?? 0;
+        if (tf === 0) continue;
+        score +=
+          (idf(term) * (tf * (BM25_K1 + 1))) /
+          (tf + BM25_K1 * (1 - BM25_B + (BM25_B * doc.length) / avgdl));
+      }
+      return { toolDef, score };
     })
-    .slice(0, _maxResults)
-    .map((toolAndScore) => toolAndScore.t);
+    .filter((scored) => scored.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxResults)
+    .map((scored) => scored.toolDef);
 };
 
 const searchTool = tool(
@@ -161,12 +232,13 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         return handler({ ...request, tools: [...tools, nativeSearchTool] });
       }
 
-      // Otherwise, execute client-side search
+      // Otherwise, execute client-side search.
+      // loadedTools is pruned to maxLoadedTools on write (in wrapToolCall), so
+      // everything in it is currently loaded — no read-time cap needed.
       deferredCatalog = deferred;
-      const maxLoadedTools =
-        creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
-      const loadedTools = request.state.loadedTools;
-      const loadedNames = loadedToolNames(loadedTools, maxLoadedTools);
+      const loadedNames = new Set(
+        request.state.loadedTools.map((t) => t.toolName)
+      );
       const visible = tools.filter(
         (t) => !isDeferred(t) || loadedNames.has(t.name)
       );
@@ -183,26 +255,30 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         DEFAULT_MAX_RESULTS;
       const maxLoadedTools =
         creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
-      const searchFn = toolSearcher ?? stubSearch;
+      const searchFn = toolSearcher ?? bm25Search;
       const query = String(
         (request.toolCall.args as { query?: unknown }).query ?? ""
       );
 
-      const loaded = loadedToolNames(request.state.loadedTools, maxLoadedTools);
-      const candidates = deferredCatalog.filter((t) => !loaded.has(t.name));
+      const loadedNames = new Set(
+        request.state.loadedTools.map((t) => t.toolName)
+      );
+      const candidates = deferredCatalog.filter(
+        (t) => !loadedNames.has(t.name)
+      );
       const discoveredTools = await searchFn(query, candidates, maxResults);
 
+      // Merge newly-discovered tools into the loaded set with fresh recency, then
+      // write-time prune to maxLoadedTools (drop the least-recently-used).
       const turn = request.state.messages.length;
       const recencyByName = new Map(
         request.state.loadedTools.map((d) => [d.toolName, d.lastUsedTurn])
       );
       for (const dt of discoveredTools) recencyByName.set(dt.name, turn);
-      const loadedTools = [...recencyByName].map(
-        ([toolName, lastUsedTurn]) => ({
-          toolName,
-          lastUsedTurn,
-        })
-      );
+      const loadedTools = [...recencyByName]
+        .map(([toolName, lastUsedTurn]) => ({ toolName, lastUsedTurn }))
+        .sort((a, b) => b.lastUsedTurn - a.lastUsedTurn)
+        .slice(0, maxLoadedTools);
 
       return new Command({
         update: {
@@ -300,17 +376,4 @@ function describeTool(t: StructuredToolInterface): DiscoveredTool {
     /* This is fine */
   }
   return result;
-}
-
-function loadedToolNames(
-  loaded: { toolName: string; lastUsedTurn: number }[],
-  maxLoadedTools: number
-): Set<string> {
-  const capped =
-    loaded.length > maxLoadedTools
-      ? [...loaded]
-          .sort((a, b) => b.lastUsedTurn - a.lastUsedTurn)
-          .slice(0, maxLoadedTools)
-      : loaded;
-  return new Set(capped.map((d) => d.toolName));
 }
