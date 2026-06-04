@@ -1,0 +1,272 @@
+import {
+  tool,
+  type ClientTool,
+  type ServerTool,
+  type StructuredToolInterface,
+  isStructuredTool,
+} from "@langchain/core/tools";
+import type { InferInteropZodInput } from "@langchain/core/utils/types";
+import { z } from "zod/v4";
+import { createMiddleware } from "../middleware.js";
+import type { LanguageModelLike } from "@langchain/core/language_models/base";
+import type {
+  ChatModelProvider,
+  ConfigurableModel,
+} from "../../chat_models/universal.js";
+import { toJsonSchema } from "@langchain/core/utils/json_schema";
+import { Command } from "@langchain/langgraph";
+import { ToolMessage } from "@langchain/core/messages";
+
+/**
+ * Where tool search executes. Server-side tool search is only supported by a
+ * limited number of model providers.
+ */
+const STRATEGIES = ["auto", "server", "client"] as const;
+export type ToolSearchStrategy = (typeof STRATEGIES)[number];
+
+const DEFAULT_STRATEGY: ToolSearchStrategy = "auto";
+const DEFAULT_MAX_RESULTS = 5;
+const DEFAULT_MAX_LOADED_TOOLS = 10;
+const SEARCH_TOOL_NAME = "search_tools";
+
+/**
+ * Searches the deferred tools (`candidates`) and returns the matches to surface.
+ */
+export type ToolSearcher = (
+  query: string,
+  candidates: StructuredToolInterface[],
+  maxResults: number
+) => StructuredToolInterface[] | Promise<StructuredToolInterface[]>;
+
+const contextSchema = z.object({
+  /**
+   * Where tool search executes. Server-side tool search is only supported by a
+   * limited number of model providers.
+   *
+   * - `"auto"`: use server-side tool search when the provider supports it, and
+   *   fall back to client-side search otherwise.
+   * - `"server"`: always use the provider's server-side tool search.
+   * - `"client"`: always use client-side tool search, which works with any
+   *   tool-calling model.
+   *
+   * @default "auto"
+   */
+  strategy: z.enum(STRATEGIES).optional(),
+  /**
+   * Maximum number of tools surfaced per search.
+   * @default 5
+   */
+  maxResults: z.number().int().min(1).optional(),
+});
+
+const stateSchema = z.object({
+  discoveredTools: z
+    .array(z.object({ toolName: z.string(), lastUsedTurn: z.number() }))
+    .default([]),
+});
+
+export type ToolSearchMiddlewareConfig = InferInteropZodInput<
+  typeof contextSchema
+> & { search?: ToolSearcher, maxLoadedTools?: number };
+
+type ServerSearchCapableProvider = Extract<
+  ChatModelProvider,
+  "anthropic" | "openai"
+>;
+type DetectedProvider = ServerSearchCapableProvider | "other";
+type ExecutionPlan =
+  | { execution: "server"; provider: ServerSearchCapableProvider }
+  | { execution: "client" };
+
+/**
+ * TODO: These docs will likely change significantly following review
+ */
+export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
+  const { search, ...creationDefaults } = config;
+  let deferredCatalog: StructuredToolInterface[] = [];
+
+  return createMiddleware({
+    name: "ToolSearch",
+    contextSchema,
+    stateSchema,
+    wrapModelCall: (request, handler) => {
+      const tools = request.tools ?? [];
+      const deferred = tools.filter(isDeferred);
+
+      // No deferred tools means nothing to search. Pass thru
+      if (deferred.length === 0) return handler(request);
+
+      const strategy =
+        request.runtime.context.strategy ??
+        creationDefaults.strategy ??
+        DEFAULT_STRATEGY;
+      const provider = getModelProvider(request.model);
+      const executionPlan = resolveExecution(strategy, provider);
+
+      // If tool search is to be executed server-side, pass tools + tool search tool
+      // to the handler
+      if (executionPlan.execution === "server") {
+        const nativeSearchTool = createServerToolSearchTool(executionPlan.provider);
+        return handler({ ...request, tools: [...tools, nativeSearchTool] });
+      }
+
+      // Otherwise, execute client-side search
+      deferredCatalog = deferred;
+      const maxLoadedTools =
+        creationDefaults.maxLoadedTools ??
+        DEFAULT_MAX_LOADED_TOOLS;
+      const discoveredTools = request.state.discoveredTools;
+      const loadedNames = loadedToolNames(discoveredTools, maxLoadedTools);
+      const visible = tools.filter(
+        (t) => !isDeferred(t) || loadedNames.has(t.name)
+      );
+
+      return handler({ ...request, tools: [...visible, searchTool] });
+    },
+    wrapToolCall: async (request, handler) => {
+      if (request.toolCall.name !== SEARCH_TOOL_NAME) return handler(request);
+
+      const maxResults =
+        request.runtime.context.maxResults ??
+        creationDefaults.maxResults ??
+        DEFAULT_MAX_RESULTS;
+      const maxLoadedTools = creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
+      const searchFn = search ?? stubSearch;
+      const query = String((request.toolCall.args as {query?: unknown}).query ?? "");
+
+      const loaded = loadedToolNames(request.state.discoveredTools, maxLoadedTools);
+      const candidates = deferredCatalog.filter((t) => !loaded.has(t.name));
+      const matches = await searchFn(query, candidates, maxResults);
+
+      const turn = request.state.messages.length;
+      const recencyByName = new Map(request.state.discoveredTools.map((d) => [d.toolName, d.lastUsedTurn]));
+      for (const m of matches) recencyByName.set(m.name, turn);
+      const discoveredTools = [...recencyByName].map(([toolName, lastUsedTurn]) => ({
+        toolName, lastUsedTurn
+      }));
+
+      return new Command({
+        update: {
+          discoveredTools,
+          messages: [
+            new ToolMessage({
+              content: JSON.stringify({ tools: matches.map(describeTool) }),
+              tool_call_id: request.toolCall.id!,
+              name: SEARCH_TOOL_NAME
+            })
+          ]
+        }
+      })
+    }
+  });
+}
+
+function isDeferred(
+  tool: ServerTool | ClientTool
+): tool is StructuredToolInterface {
+  return (
+    isStructuredTool(tool) &&
+    (tool as { extras?: { defer_loading?: unknown } }).extras?.defer_loading ===
+      true
+  );
+}
+
+function getModelProvider(model: LanguageModelLike): DetectedProvider {
+  const name = model.getName();
+  const configured =
+    name === "ConfigurableModel"
+      ? (model as ConfigurableModel)._defaultConfig?.modelProvider
+      : undefined;
+  if (name === "ChatAnthropic" || configured === "anthropic")
+    return "anthropic";
+  if (name === "ChatOpenAI" || configured === "openai") return "openai";
+  return "other";
+}
+
+function supportsServerToolSearch(
+  provider: DetectedProvider
+): provider is ServerSearchCapableProvider {
+  return ["anthropic", "openai"].includes(provider);
+}
+
+function createServerToolSearchTool(
+  provider: Extract<DetectedProvider, "anthropic" | "openai">
+) {
+  switch (provider) {
+    case "anthropic":
+      return {
+        type: "tool_search_tool_regex_20251119",
+        name: "tool_search_tool_regex",
+      };
+    case "openai":
+      return { type: "tool_search" };
+    default:
+      throw new Error('provider must be either "anthropic" or "openai');
+  }
+}
+
+/**
+ * Used to both discover the tool search execution environment and narrow the provider
+ * type when utilizing server-side tool search.
+ */
+function resolveExecution(
+  strategy: ToolSearchStrategy,
+  provider: DetectedProvider
+): ExecutionPlan {
+  if (strategy !== "client" && supportsServerToolSearch(provider)) {
+    return { execution: "server", provider };
+  }
+  return { execution: "client" };
+}
+
+/**
+ * TODO: Actual search algo
+ */
+const stubSearch: ToolSearcher = (_query, _candidates, _maxResults) => {
+  return _candidates
+    .map((t) => {
+      const score = 1;
+      return { t, score };
+    })
+    .slice(0, _maxResults)
+    .map((toolAndScore) => toolAndScore.t);
+};
+
+type DiscoveredTool = {
+  name: string;
+  description: string;
+  parameters?: ReturnType<typeof toJsonSchema>;
+};
+function describeTool(t: StructuredToolInterface): DiscoveredTool {
+  const result: DiscoveredTool = { name: t.name, description: t.description };
+  try {
+    result.parameters = toJsonSchema(t.schema);
+  } catch {
+    /* This is fine */
+  }
+  return result;
+}
+
+const searchTool = tool(async () => {
+    throw new Error(`${SEARCH_TOOL_NAME} execution must be handled via wrapToolCall`);
+  }, {
+  name: SEARCH_TOOL_NAME,
+  description:
+    "Search for additional tools relevant to the user's goal. Returns matching tool names, " +
+    "descriptions, and parameter schemas. Only call this when none of your already-available " +
+    "tools fit — discovered tools stay available across turns.",
+  schema: z.object({
+    query: z.string().describe("Keywords describing the capability you need"),
+  }),
+});
+
+function loadedToolNames(discovered: {toolName: string; lastUsedTurn: number}[], maxLoadedTools: number): Set<string> {
+  const capped =
+    discovered.length > maxLoadedTools
+      ? [...discovered]
+          .sort((a, b) => b.lastUsedTurn - a.lastUsedTurn)
+          .slice(0, maxLoadedTools)
+      : discovered;
+  return new Set(capped.map((d) => d.toolName));
+}
+
