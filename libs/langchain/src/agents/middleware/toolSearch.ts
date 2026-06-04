@@ -21,10 +21,10 @@ import { ToolMessage } from "@langchain/core/messages";
  * Where tool search executes. Server-side tool search is only supported by a
  * limited number of model providers.
  */
-const STRATEGIES = ["auto", "server", "client"] as const;
-export type ToolSearchStrategy = (typeof STRATEGIES)[number];
+const EXECUTION_ENVIRONMENTS = ["auto", "server", "client"] as const;
+export type ExecutionEnvironment = (typeof EXECUTION_ENVIRONMENTS)[number];
 
-const DEFAULT_STRATEGY: ToolSearchStrategy = "auto";
+const DEFAULT_EXECUTION_ENVIRONMENT: ExecutionEnvironment = "auto";
 const DEFAULT_MAX_RESULTS = 5;
 const DEFAULT_MAX_LOADED_TOOLS = 10;
 const SEARCH_TOOL_NAME = "search_tools";
@@ -51,7 +51,7 @@ const contextSchema = z.object({
    *
    * @default "auto"
    */
-  strategy: z.enum(STRATEGIES).optional(),
+  executionEnvironment: z.enum(EXECUTION_ENVIRONMENTS).optional(),
   /**
    * Maximum number of tools surfaced per search.
    * @default 5
@@ -67,7 +67,7 @@ const stateSchema = z.object({
 
 export type ToolSearchMiddlewareConfig = InferInteropZodInput<
   typeof contextSchema
-> & { search?: ToolSearcher; maxLoadedTools?: number };
+> & { toolSearcher?: ToolSearcher; maxLoadedTools?: number };
 
 type ServerSearchCapableProvider = Extract<
   ChatModelProvider,
@@ -113,7 +113,7 @@ const searchTool = tool(
  * TODO: These docs will likely change significantly following review
  */
 export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
-  const { search, ...creationDefaults } = config;
+  const { toolSearcher, ...creationDefaults } = config;
   let deferredCatalog: StructuredToolInterface[] = [];
 
   return createMiddleware({
@@ -127,12 +127,12 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       // No deferred tools means nothing to search. Pass thru
       if (deferred.length === 0) return handler(request);
 
-      const strategy =
-        request.runtime.context.strategy ??
-        creationDefaults.strategy ??
-        DEFAULT_STRATEGY;
+      const executionEnvironment =
+        request.runtime.context.executionEnvironment ??
+        creationDefaults.executionEnvironment ??
+        DEFAULT_EXECUTION_ENVIRONMENT;
       const provider = getModelProvider(request.model);
-      const executionPlan = resolveExecution(strategy, provider);
+      const executionPlan = resolveExecution(executionEnvironment, provider);
 
       // If tool search is to be executed server-side, pass tools + tool search tool
       // to the handler
@@ -164,7 +164,7 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         DEFAULT_MAX_RESULTS;
       const maxLoadedTools =
         creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
-      const searchFn = search ?? stubSearch;
+      const searchFn = toolSearcher ?? stubSearch;
       const query = String(
         (request.toolCall.args as { query?: unknown }).query ?? ""
       );
@@ -253,12 +253,19 @@ function createServerToolSearchTool(
  * type when utilizing server-side tool search.
  */
 function resolveExecution(
-  strategy: ToolSearchStrategy,
+  executionEnvironment: ExecutionEnvironment,
   provider: DetectedProvider
 ): ExecutionPlan {
-  if (strategy !== "client" && supportsServerToolSearch(provider)) {
+  if (executionEnvironment !== "client" && supportsServerToolSearch(provider)) {
     return { execution: "server", provider };
   }
+
+  if (executionEnvironment === "server") {
+    throw new Error(
+      `executionEnvironment "server" requires a provider with server-side tool search, but got ${provider}. Use "auto" to fall back to client-side tool search.`
+    );
+  }
+
   return { execution: "client" };
 }
 
