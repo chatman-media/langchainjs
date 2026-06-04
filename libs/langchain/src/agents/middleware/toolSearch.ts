@@ -250,6 +250,18 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
     wrapToolCall: async (request, handler) => {
       if (request.toolCall.name !== SEARCH_TOOL_NAME) return handler(request);
 
+      const { query } = request.toolCall.args as { query?: string };
+
+      // If the model failed to populate a query, short-circuit
+      if (!query) {
+        return new ToolMessage({
+          status: "error",
+          content: `${SEARCH_TOOL_NAME} requires a non-empty "query".`,
+          tool_call_id: request.toolCall.id!,
+          name: SEARCH_TOOL_NAME,
+        });
+      }
+
       const context = contextSchema.parse(request.runtime.context ?? {});
 
       const maxResults =
@@ -260,7 +272,6 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
 
       const searchFn = toolSearcher ?? bm25Search;
-      const { query = "" } = request.toolCall.args as { query?: string };
 
       // Search for tools
       const loadedNames = new Set(
