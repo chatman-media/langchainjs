@@ -233,6 +233,40 @@ describe("toolSearchMiddleware", () => {
     expect((result as any).loadedTools).toHaveLength(1);
   });
 
+  it("returns a recoverable error when search_tools is called without a query", async () => {
+    const { getWeather, sendEmail } = makeTools();
+    const model = new FakeToolCallingChatModel({
+      responses: [
+        new AIMessage({
+          content: "",
+          tool_calls: [{ id: "s1", name: "search_tools", args: {} }],
+        }),
+        new AIMessage("recovered"),
+      ],
+    });
+
+    const agent = createAgent({
+      model,
+      tools: deferredToolGroup([getWeather, sendEmail]),
+      middleware: [toolSearchMiddleware()],
+    });
+
+    const result = await agent.invoke({
+      messages: [new HumanMessage("find me something")],
+    });
+
+    const toolMsg = result.messages.find(
+      (m): m is ToolMessage =>
+        m instanceof ToolMessage && m.name === "search_tools"
+    );
+    
+    expect(toolMsg?.status).toBe("error");
+    expect(toolMsg?.content).toMatch(/query/);
+    
+    // nothing was loaded off the back of a malformed call
+    expect((result as any).loadedTools).toEqual([]);
+  });
+
   describe("server execution path", () => {
     function forwardedTools(modelName: string) {
       const { getWeather } = makeTools();
