@@ -213,15 +213,18 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       const tools = request.tools ?? [];
       const deferred = tools.filter(isDeferred);
 
-      // No deferred tools means nothing to search. Pass thru
-      if (deferred.length === 0) return handler(request);
-
+      // Eagerly check to ensure a valid `executionEnvironment`. Fail-fast should apply
+      // with incorrect config even if it's just a pass-thru
       const executionEnvironment =
         request.runtime.context.executionEnvironment ??
         creationDefaults.executionEnvironment ??
         DEFAULT_EXECUTION_ENVIRONMENT;
+
       const provider = getModelProvider(request.model);
       const executionPlan = resolveExecution(executionEnvironment, provider);
+
+      // No deferred tools means nothing to search. Pass thru
+      if (deferred.length === 0) return handler(request);
 
       // If tool search is to be executed server-side, pass tools + tool search tool
       // to the handler
@@ -233,8 +236,6 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       }
 
       // Otherwise, execute client-side search.
-      // loadedTools is pruned to maxLoadedTools on write (in wrapToolCall), so
-      // everything in it is currently loaded — no read-time cap needed.
       deferredCatalog = deferred;
       const loadedNames = new Set(
         request.state.loadedTools.map((t) => t.toolName)
@@ -249,17 +250,19 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
     wrapToolCall: async (request, handler) => {
       if (request.toolCall.name !== SEARCH_TOOL_NAME) return handler(request);
 
+      const context = contextSchema.parse(request.runtime.context ?? {});
+
       const maxResults =
-        request.runtime.context.maxResults ??
+        context.maxResults ??
         creationDefaults.maxResults ??
         DEFAULT_MAX_RESULTS;
       const maxLoadedTools =
         creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
-      const searchFn = toolSearcher ?? bm25Search;
-      const query = String(
-        (request.toolCall.args as { query?: unknown }).query ?? ""
-      );
 
+      const searchFn = toolSearcher ?? bm25Search;
+      const { query = "" } = request.toolCall.args as { query?: string };
+
+      // Search for tools
       const loadedNames = new Set(
         request.state.loadedTools.map((t) => t.toolName)
       );
@@ -268,7 +271,7 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       );
       const discoveredTools = await searchFn(query, candidates, maxResults);
 
-      // Merge newly-discovered tools into the loaded set with fresh recency, then
+      // Merge newly-discovered tools into the loaded set, then
       // write-time prune to maxLoadedTools (drop the least-recently-used).
       const turn = request.state.messages.length;
       const recencyByName = new Map(
