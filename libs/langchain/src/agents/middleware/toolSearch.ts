@@ -30,7 +30,8 @@ const DEFAULT_MAX_LOADED_TOOLS = 10;
 const SEARCH_TOOL_NAME = "search_tools";
 
 /**
- * Searches the deferred tools (`candidates`) and returns the matches to surface.
+ * Searches the deferred tools (`candidates`) and returns the discovered tools to
+ * surface to the model.
  */
 export type ToolSearcher = (
   query: string,
@@ -60,7 +61,7 @@ const contextSchema = z.object({
 });
 
 const stateSchema = z.object({
-  discoveredTools: z
+  loadedTools: z
     .array(z.object({ toolName: z.string(), lastUsedTurn: z.number() }))
     .default([]),
 });
@@ -113,7 +114,9 @@ const searchTool = tool(
  * TODO: maybe widen the input type. No real need to constrain it to StructuredToolInterface
  * so long as it improves ergonomics
  */
-export function deferredToolGroup<T extends StructuredToolInterface>(tools: T[]) {
+export function deferredToolGroup<T extends StructuredToolInterface>(
+  tools: T[]
+) {
   return tools.map((t) => {
     (t as { extras?: Record<string, unknown> }).extras = {
       ...(t as { extras?: Record<string, unknown> }).extras,
@@ -162,8 +165,8 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       deferredCatalog = deferred;
       const maxLoadedTools =
         creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
-      const discoveredTools = request.state.discoveredTools;
-      const loadedNames = loadedToolNames(discoveredTools, maxLoadedTools);
+      const loadedTools = request.state.loadedTools;
+      const loadedNames = loadedToolNames(loadedTools, maxLoadedTools);
       const visible = tools.filter(
         (t) => !isDeferred(t) || loadedNames.has(t.name)
       );
@@ -185,19 +188,16 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         (request.toolCall.args as { query?: unknown }).query ?? ""
       );
 
-      const loaded = loadedToolNames(
-        request.state.discoveredTools,
-        maxLoadedTools
-      );
+      const loaded = loadedToolNames(request.state.loadedTools, maxLoadedTools);
       const candidates = deferredCatalog.filter((t) => !loaded.has(t.name));
-      const matches = await searchFn(query, candidates, maxResults);
+      const discoveredTools = await searchFn(query, candidates, maxResults);
 
       const turn = request.state.messages.length;
       const recencyByName = new Map(
-        request.state.discoveredTools.map((d) => [d.toolName, d.lastUsedTurn])
+        request.state.loadedTools.map((d) => [d.toolName, d.lastUsedTurn])
       );
-      for (const m of matches) recencyByName.set(m.name, turn);
-      const discoveredTools = [...recencyByName].map(
+      for (const dt of discoveredTools) recencyByName.set(dt.name, turn);
+      const loadedTools = [...recencyByName].map(
         ([toolName, lastUsedTurn]) => ({
           toolName,
           lastUsedTurn,
@@ -206,10 +206,12 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
 
       return new Command({
         update: {
-          discoveredTools,
+          loadedTools,
           messages: [
             new ToolMessage({
-              content: JSON.stringify({ tools: matches.map(describeTool) }),
+              content: JSON.stringify({
+                tools: discoveredTools.map(describeTool),
+              }),
               tool_call_id: request.toolCall.id!,
               name: SEARCH_TOOL_NAME,
             }),
@@ -301,14 +303,14 @@ function describeTool(t: StructuredToolInterface): DiscoveredTool {
 }
 
 function loadedToolNames(
-  discovered: { toolName: string; lastUsedTurn: number }[],
+  loaded: { toolName: string; lastUsedTurn: number }[],
   maxLoadedTools: number
 ): Set<string> {
   const capped =
-    discovered.length > maxLoadedTools
-      ? [...discovered]
+    loaded.length > maxLoadedTools
+      ? [...loaded]
           .sort((a, b) => b.lastUsedTurn - a.lastUsedTurn)
           .slice(0, maxLoadedTools)
-      : discovered;
+      : loaded;
   return new Set(capped.map((d) => d.toolName));
 }
