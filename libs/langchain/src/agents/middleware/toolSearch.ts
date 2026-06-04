@@ -67,7 +67,7 @@ const stateSchema = z.object({
 
 export type ToolSearchMiddlewareConfig = InferInteropZodInput<
   typeof contextSchema
-> & { search?: ToolSearcher, maxLoadedTools?: number };
+> & { search?: ToolSearcher; maxLoadedTools?: number };
 
 type ServerSearchCapableProvider = Extract<
   ChatModelProvider,
@@ -77,6 +77,37 @@ type DetectedProvider = ServerSearchCapableProvider | "other";
 type ExecutionPlan =
   | { execution: "server"; provider: ServerSearchCapableProvider }
   | { execution: "client" };
+
+/**
+ * TODO: Actual search algo
+ */
+const stubSearch: ToolSearcher = (_query, _candidates, _maxResults) => {
+  return _candidates
+    .map((t) => {
+      const score = 1;
+      return { t, score };
+    })
+    .slice(0, _maxResults)
+    .map((toolAndScore) => toolAndScore.t);
+};
+
+const searchTool = tool(
+  async () => {
+    throw new Error(
+      `${SEARCH_TOOL_NAME} execution must be handled via wrapToolCall`
+    );
+  },
+  {
+    name: SEARCH_TOOL_NAME,
+    description:
+      "Search for additional tools relevant to the user's goal. Returns matching tool names, " +
+      "descriptions, and parameter schemas. Only call this when none of your already-available " +
+      "tools fit — discovered tools stay available across turns.",
+    schema: z.object({
+      query: z.string().describe("Keywords describing the capability you need"),
+    }),
+  }
+);
 
 /**
  * TODO: These docs will likely change significantly following review
@@ -106,15 +137,16 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
       // If tool search is to be executed server-side, pass tools + tool search tool
       // to the handler
       if (executionPlan.execution === "server") {
-        const nativeSearchTool = createServerToolSearchTool(executionPlan.provider);
+        const nativeSearchTool = createServerToolSearchTool(
+          executionPlan.provider
+        );
         return handler({ ...request, tools: [...tools, nativeSearchTool] });
       }
 
       // Otherwise, execute client-side search
       deferredCatalog = deferred;
       const maxLoadedTools =
-        creationDefaults.maxLoadedTools ??
-        DEFAULT_MAX_LOADED_TOOLS;
+        creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
       const discoveredTools = request.state.discoveredTools;
       const loadedNames = loadedToolNames(discoveredTools, maxLoadedTools);
       const visible = tools.filter(
@@ -130,20 +162,31 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
         request.runtime.context.maxResults ??
         creationDefaults.maxResults ??
         DEFAULT_MAX_RESULTS;
-      const maxLoadedTools = creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
+      const maxLoadedTools =
+        creationDefaults.maxLoadedTools ?? DEFAULT_MAX_LOADED_TOOLS;
       const searchFn = search ?? stubSearch;
-      const query = String((request.toolCall.args as {query?: unknown}).query ?? "");
+      const query = String(
+        (request.toolCall.args as { query?: unknown }).query ?? ""
+      );
 
-      const loaded = loadedToolNames(request.state.discoveredTools, maxLoadedTools);
+      const loaded = loadedToolNames(
+        request.state.discoveredTools,
+        maxLoadedTools
+      );
       const candidates = deferredCatalog.filter((t) => !loaded.has(t.name));
       const matches = await searchFn(query, candidates, maxResults);
 
       const turn = request.state.messages.length;
-      const recencyByName = new Map(request.state.discoveredTools.map((d) => [d.toolName, d.lastUsedTurn]));
+      const recencyByName = new Map(
+        request.state.discoveredTools.map((d) => [d.toolName, d.lastUsedTurn])
+      );
       for (const m of matches) recencyByName.set(m.name, turn);
-      const discoveredTools = [...recencyByName].map(([toolName, lastUsedTurn]) => ({
-        toolName, lastUsedTurn
-      }));
+      const discoveredTools = [...recencyByName].map(
+        ([toolName, lastUsedTurn]) => ({
+          toolName,
+          lastUsedTurn,
+        })
+      );
 
       return new Command({
         update: {
@@ -152,12 +195,12 @@ export function toolSearchMiddleware(config: ToolSearchMiddlewareConfig = {}) {
             new ToolMessage({
               content: JSON.stringify({ tools: matches.map(describeTool) }),
               tool_call_id: request.toolCall.id!,
-              name: SEARCH_TOOL_NAME
-            })
-          ]
-        }
-      })
-    }
+              name: SEARCH_TOOL_NAME,
+            }),
+          ],
+        },
+      });
+    },
   });
 }
 
@@ -219,19 +262,6 @@ function resolveExecution(
   return { execution: "client" };
 }
 
-/**
- * TODO: Actual search algo
- */
-const stubSearch: ToolSearcher = (_query, _candidates, _maxResults) => {
-  return _candidates
-    .map((t) => {
-      const score = 1;
-      return { t, score };
-    })
-    .slice(0, _maxResults)
-    .map((toolAndScore) => toolAndScore.t);
-};
-
 type DiscoveredTool = {
   name: string;
   description: string;
@@ -247,20 +277,10 @@ function describeTool(t: StructuredToolInterface): DiscoveredTool {
   return result;
 }
 
-const searchTool = tool(async () => {
-    throw new Error(`${SEARCH_TOOL_NAME} execution must be handled via wrapToolCall`);
-  }, {
-  name: SEARCH_TOOL_NAME,
-  description:
-    "Search for additional tools relevant to the user's goal. Returns matching tool names, " +
-    "descriptions, and parameter schemas. Only call this when none of your already-available " +
-    "tools fit — discovered tools stay available across turns.",
-  schema: z.object({
-    query: z.string().describe("Keywords describing the capability you need"),
-  }),
-});
-
-function loadedToolNames(discovered: {toolName: string; lastUsedTurn: number}[], maxLoadedTools: number): Set<string> {
+function loadedToolNames(
+  discovered: { toolName: string; lastUsedTurn: number }[],
+  maxLoadedTools: number
+): Set<string> {
   const capped =
     discovered.length > maxLoadedTools
       ? [...discovered]
@@ -269,4 +289,3 @@ function loadedToolNames(discovered: {toolName: string; lastUsedTurn: number}[],
       : discovered;
   return new Set(capped.map((d) => d.toolName));
 }
-
