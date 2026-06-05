@@ -259,12 +259,44 @@ describe("toolSearchMiddleware", () => {
       (m): m is ToolMessage =>
         m instanceof ToolMessage && m.name === "search_tools"
     );
-    
+
     expect(toolMsg?.status).toBe("error");
     expect(toolMsg?.content).toMatch(/query/);
-    
+
     // nothing was loaded off the back of a malformed call
     expect((result as any).loadedTools).toEqual([]);
+  });
+
+  describe("client execution path", () => {
+    it("forwards non-deferred + already-loaded tools + the search tool, hiding unloaded ones", async () => {
+      const { getWeather, sendEmail, bookHotel } = makeTools();
+      // get_weather: non-deferred (always visible)
+      // send_email + book_hotel: deferred; send_email already loaded, book_hotel not
+      const tools = [getWeather, ...deferredToolGroup([sendEmail, bookHotel])];
+      const handler = vi.fn(async (_req: any) => new AIMessage("ok"));
+      const request = {
+        model: { getName: () => "fake" }, // unrecognized provider -> client path
+        tools,
+        runtime: { context: {} },
+        state: {
+          loadedTools: [{ toolName: "send_email", lastUsedTurn: 0 }],
+          messages: [],
+        },
+      } as any;
+
+      const mw = toolSearchMiddleware();
+      await mw.wrapModelCall!(request, handler);
+
+      const names = handler.mock.calls[0][0].tools.map((t: any) => t.name);
+      // all three kinds reach the model together: non-deferred, loaded, search tool
+      expect(names).toEqual(
+        expect.arrayContaining(["get_weather", "send_email", "search_tools"])
+      );
+      
+      // ...and the unloaded deferred tool stays hidden
+      expect(names).not.toContain("book_hotel");
+      expect(names).toHaveLength(3);
+    });
   });
 
   describe("server execution path", () => {
